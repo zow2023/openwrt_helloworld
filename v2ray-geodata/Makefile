@@ -1,3 +1,4 @@
+
 #
 # Copyright (C) 2015-2016 OpenWrt.org
 #
@@ -46,12 +47,10 @@ define Build/Compile
 		cd $(PKG_BUILD_DIR); \
 		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOIP_URL)" -o geoip.dat --progress-bar; \
 		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOSITE_URL)" -o geosite.dat --progress-bar; \
-		geoip_sha="$$(curl -fsSL "$(GEOIP_URL).sha256sum" | awk 'NR==1 {print $$1}')"; \
-		geosite_sha="$$(curl -fsSL "$(GEOSITE_URL).sha256sum" | awk 'NR==1 {print $$1}')"; \
-		test -n "$$geoip_sha"; \
-		test -n "$$geosite_sha"; \
-		printf '%s  %s\n' "$$geoip_sha" geoip.dat | sha256sum -c -; \
-		printf '%s  %s\n' "$$geosite_sha" geosite.dat | sha256sum -c -; \
+		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOIP_URL).sha256sum" -o geoip.dat.sha256sum; \
+		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOSITE_URL).sha256sum" -o geosite.dat.sha256sum; \
+		sha256sum -c geoip.dat.sha256sum; \
+		sha256sum -c geosite.dat.sha256sum; \
 	)
 endef
 
