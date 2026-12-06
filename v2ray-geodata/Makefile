@@ -42,12 +42,16 @@ GEOSITE_URL:=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/dow
 
 define Build/Compile
 	( \
-		pushd $(PKG_BUILD_DIR) ; \
-		curl -L $(GEOIP_URL) -o geoip.dat --progress-bar ; \
-		curl -L $(GEOSITE_URL) -o geosite.dat --progress-bar ; \
-		[ "$(curl -sL $(GEOIP_URL).sha256sum | awk '{print $1}')" != "$(sha256sum geoip.dat | awk '{print $1}')" ] && exit 1 ; \
-		[ "$(curl -sL $(GEOSITE_URL).sha256sum | awk '{print $1}')" != "$(sha256sum geosite.dat | awk '{print $1}')" ] && exit 1 ; \
-		popd ; \
+		set -eu; \
+		cd $(PKG_BUILD_DIR); \
+		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOIP_URL)" -o geoip.dat --progress-bar; \
+		curl -fL --retry 3 --retry-all-errors --connect-timeout 20 "$(GEOSITE_URL)" -o geosite.dat --progress-bar; \
+		geoip_sha="$$(curl -fsSL "$(GEOIP_URL).sha256sum" | awk 'NR==1 {print $$1}')"; \
+		geosite_sha="$$(curl -fsSL "$(GEOSITE_URL).sha256sum" | awk 'NR==1 {print $$1}')"; \
+		test -n "$$geoip_sha"; \
+		test -n "$$geosite_sha"; \
+		printf '%s  %s\n' "$$geoip_sha" geoip.dat | sha256sum -c -; \
+		printf '%s  %s\n' "$$geosite_sha" geosite.dat | sha256sum -c -; \
 	)
 endef
 
