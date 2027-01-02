@@ -558,13 +558,24 @@ local function parse_node_url(content, legacy_auth)
 	if legacy_auth then
 		local auth, endpoint = content:match("^([^@#]*)@(.*)$")
 		-- 旧链接先按 @ 拆分，再处理查询串，因此认证信息里可以有未转义的 /。
-		if auth and (not url or url.userinfo ~= auth or endpoint:find("^[^#]*@")) then
-			input = "node://" .. endpoint:gsub("^([^@#]*)@[^#]*", "%1")
+		if auth then
+			-- 认证信息里也可能有未转义的 @，以地址前最后一个为准；路径和参数里的 @ 保持不变。
+			local rest = endpoint:match("^([^/?#]*)@")
+			if rest then
+				auth = auth .. "@" .. rest
+				endpoint = endpoint:sub(#rest + 2)
+			end
+			input = "node://" .. endpoint
 			url = api.parseURL(input) or api.parseURL(input, true)
 			url.userinfo = auth
 		end
 	end
-	return url or api.parseURL(input, true)
+	url = url or api.parseURL(input, true)
+	if url.userinfo then
+		-- 认证信息里的 + 是普通字符，先转义，避免 UrlDecode 把它变成空格。
+		url.userinfo = url.userinfo:gsub("%+", "%%2B")
+	end
+	return url
 end
 
 local function node_address(url, default_port)
@@ -590,16 +601,13 @@ local function parse_host_port(host_port, default_port)
 	return node_address(parse_node_url(host), default_port)
 end
 
-local function parse_query(search, mode, strip_query_slash)
+local function parse_query(search, mode)
 	-- mode 参数 decode 和 plus 都先解码键名再转小写，plus 还保留参数值里的 +。
-	-- 旧代码只取第一个 ? 后的查询片段，部分协议还会去掉下一个 ? 前的 /。
-	local query = search and search:match("^[^?]*")
-	if strip_query_slash and query ~= search then
-		query = query:gsub("/$", "")
-	end
+	-- ech 的值是 Base64 或“域名+DNS”格式，始终保留 +。
+	-- 参数值里可能有未编码的 ?，例如 path=/?ed=2560，因此只按 & 拆分。
 	local params = {}
 	local decode_key = mode == "decode" or mode == "plus"
-	for _, item in pairs(split(query, "&")) do
+	for _, item in pairs(split(search, "&")) do
 		local pos = item:find("=", 1, true)
 		if pos and pos > 1 then
 			local key, value = item:sub(1, pos - 1), item:sub(pos + 1)
@@ -609,7 +617,7 @@ local function parse_query(search, mode, strip_query_slash)
 			if mode == "lower" or decode_key then
 				key = key:lower()
 			end
-			if mode == "plus" then
+			if mode == "plus" or (key == "ech" and mode ~= "raw") then
 				value = UrlDecode(value:gsub("%+", "%%2B"))
 			elseif mode ~= "raw" then
 				value = UrlDecode(value)
@@ -631,6 +639,26 @@ local function parse_raw_http_list(value)
 		if item ~= "" then values[#values + 1] = item end
 	end
 	return #values > 0 and values or nil
+end
+
+local function parse_xhttp(result, params)
+	result.xhttp_host = params.host
+	result.xhttp_path = params.path
+	result.xhttp_mode = params.mode or "auto"
+	local extra = params.extra
+	if type(extra) == "table" then extra = jsonStringify(extra) end
+	if type(extra) == "string" and extra ~= "" then
+		result.use_xhttp_extra = "1"
+		result.xhttp_extra = api.base64Encode(extra)
+		local success, data = pcall(jsonParse, extra)
+		if success and type(data) == "table" then
+			local download = (type(data.extra) == "table" and data.extra.downloadSettings) or data.downloadSettings
+			local address = type(download) == "table" and download.address
+			if type(address) == "string" and address ~= "" then
+				result.download_address = address:gsub("^%[", ""):gsub("%]$", "")
+			end
+		end
+	end
 end
 
 -- 处理数据
@@ -733,6 +761,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				info.ps = params.remark or params.remarks
 				info.net = (params.obfs == "websocket") and "ws" or (params.obfs or "tcp")
 				info.path = params.path
+				info.mode, info.extra = params.mode, params.extra
 				info.aid = params.alterId or "0"
 				info.tls = params.tls
 				info.sni = params.peer
@@ -764,6 +793,8 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 
 		if not info.net then info.net = "tcp" end
 		info.net = string.lower(info.net)
+		if info.net == "splithttp" then info.net = "xhttp" end
+		if info.net == "xhttp" and has_xray then result.type = "Xray" end
 		if result.type == "sing-box" and info.net == "raw" then
 			info.net = "tcp"
 		elseif result.type == "Xray" and info.net == "tcp" then
@@ -822,8 +853,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			result.grpc_serviceName = info.path
 		end
 		if info.net == 'xhttp' then
-			result.xhttp_host = info.host
-			result.xhttp_path = info.path
+			parse_xhttp(result, info)
 		end
 		if info.net == 'httpupgrade' then
 			result.httpupgrade_host = info.host
@@ -877,7 +907,9 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		local url = api.parseURL("ss://" .. content, true)
 		result.remarks = UrlDecode(url.hash)
 		local info = url.payload
-		local params = parse_query(url.search, nil, true)
+		local params = parse_query(url.search)
+		if params.type then params.type = string.lower(params.type) end
+		if params.type == "splithttp" then params.type = "xhttp" end
 		if url.search then
 			if params.plugin then
 				local plugin_info = params.plugin
@@ -995,7 +1027,6 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			end
 
 			if params.type then
-				params.type = string.lower(params.type)
 				if result.type == "sing-box" and params.type == "raw" then
 					params.type = "tcp"
 				elseif result.type == "Xray" and params.type == "tcp" then
@@ -1050,17 +1081,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 						if result.type ~= "Xray" then
 							result.error_msg = api.i18n.translatef("Please replace %s to support %s transmission method.", "Xray", "xhttp")
 						end
-						result.xhttp_host = params.host
-						result.xhttp_path = params.path
-						result.xhttp_mode = params.mode or "auto"
-						result.use_xhttp_extra = (params.extra and params.extra ~= "") and "1" or nil
-						result.xhttp_extra = (params.extra and params.extra ~= "") and api.base64Encode(params.extra) or nil
-						local success, Data = pcall(jsonParse, params.extra)
-						if success and Data then
-							local address = (Data.extra and Data.extra.downloadSettings and Data.extra.downloadSettings.address)
-									or (Data.downloadSettings and Data.downloadSettings.address)
-							result.download_address = (address and address ~= "") and address:gsub("^%[", ""):gsub("%]$", "") or nil
-						end
+						parse_xhttp(result, params)
 					end
 					result.tls = "0"
 					if params.security == "tls" or params.security == "reality" then
@@ -1153,7 +1174,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.remarks = UrlDecode(url.hash)
 		if url.userinfo then
 			result.password = UrlDecode(url.userinfo)
-			local params = parse_query(url.search, nil, true)
+			local params = parse_query(url.search)
 			result.address, result.port = node_address(url, "443")
 
 			params.security = params.security or "tls"
@@ -1182,6 +1203,8 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 
 			if not params.type then params.type = "tcp" end
 			params.type = string.lower(params.type)
+			if params.type == "splithttp" then params.type = "xhttp" end
+			if params.type == "xhttp" and has_xray then result.type = "Xray" end
 			if result.type == "sing-box" and params.type == "raw" then
 				params.type = "tcp"
 			elseif result.type == "Xray" and params.type == "tcp" then
@@ -1231,8 +1254,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				result.grpc_mode = params.mode or "gun"
 			end
 			if params.type == 'xhttp' then
-				result.xhttp_host = params.host
-				result.xhttp_path = params.path
+				parse_xhttp(result, params)
 			end
 			if params.type == 'httpupgrade' then
 				result.httpupgrade_host = params.host
@@ -1275,11 +1297,12 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.remarks = UrlDecode(url.hash)
 		if url.userinfo then
 			result.uuid = UrlDecode(url.userinfo)
-			local params = parse_query(url.search, nil, true)
+			local params = parse_query(url.search)
 			result.address, result.port = node_address(url, "443")
 
 			if not params.type then params.type = "tcp" end
 			params.type = string.lower(params.type)
+			if params.type == "splithttp" then params.type = "xhttp" end
 			if ({ xhttp=true, kcp=true, mkcp=true })[params.type] and result.type ~= "Xray" and has_xray then
 				result.type = "Xray"
 			end
@@ -1333,17 +1356,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				result.grpc_mode = params.mode or "gun"
 			end
 			if params.type == 'xhttp' then
-				result.xhttp_host = params.host
-				result.xhttp_path = params.path
-				result.xhttp_mode = params.mode or "auto"
-				result.use_xhttp_extra = (params.extra and params.extra ~= "") and "1" or nil
-				result.xhttp_extra = (params.extra and params.extra ~= "") and api.base64Encode(params.extra) or nil
-				local success, Data = pcall(jsonParse, params.extra)
-				if success and Data then
-					local address = (Data.extra and Data.extra.downloadSettings and Data.extra.downloadSettings.address)
-							or (Data.downloadSettings and Data.downloadSettings.address)
-					result.download_address = (address and address ~= "") and address:gsub("^%[", ""):gsub("%]$", "") or nil
-				end
+				parse_xhttp(result, params)
 			end
 			if params.type == 'httpupgrade' then
 				result.httpupgrade_host = params.host
@@ -1403,7 +1416,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 
 		local url = parse_node_url(content)
 		result.remarks = UrlDecode(url.hash)
-		local params = parse_query(url.search, nil, true)
+		local params = parse_query(url.search)
 		if url.userinfo then
 			result.address, result.port = parse_host_port(url.userinfo .. "@" .. url.host, "443")
 		else
@@ -1428,7 +1441,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if url.userinfo then
 			result.hysteria2_auth_password = UrlDecode(url.userinfo)
 		end
-		local params = parse_query(url.search, "lower", url.userinfo ~= nil)
+		local params = parse_query(url.search, "lower")
 		result.address, result.port = node_address(url, "443")
 		result.tls_serverName = params.sni
 		result.tls_pinSHA256 = params.pcs or params.pinsha256
@@ -1477,16 +1490,19 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if url.userinfo then
 			local auth = url.userinfo
 			local idx = auth:find(":", 1, true)
-			if not idx then --修正某些链接会把uuid和password之间的:进行编码
-				auth = UrlDecode(auth)
-				idx = auth:find(":", 1, true)
-			end
 			if idx then
 				result.uuid = UrlDecode(auth:sub(1, idx - 1))
 				result.password = UrlDecode(auth:sub(idx + 1))
+			else --修正某些链接会把uuid和password之间的:进行编码
+				auth = UrlDecode(auth)
+				idx = auth:find(":", 1, true)
+				if idx then
+					result.uuid = auth:sub(1, idx - 1)
+					result.password = auth:sub(idx + 1)
+				end
 			end
 		end
-		local params = parse_query(url.search, "lower", url.userinfo ~= nil)
+		local params = parse_query(url.search, "lower")
 		result.address, result.port = node_address(url, "443")
 		result.tls_serverName = params.sni
 		result.tls_disable_sni = params.disable_sni
@@ -1510,7 +1526,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.remarks = UrlDecode(url.hash)
 		if url.userinfo then
 			result.password = UrlDecode(url.userinfo)
-			local params = parse_query(url.search, "lower", true)
+			local params = parse_query(url.search, "lower")
 			result.address, result.port = node_address(url, "443")
 			result.tls = "0"
 			if not params.security or params.security == "" then
@@ -1561,7 +1577,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				result.password = UrlDecode(auth)
 			end
 		end
-		local params = parse_query(url.search, nil, url.userinfo ~= nil)
+		local params = parse_query(url.search)
 		result.address, result.port = node_address(url, "443")
 		result.tls_serverName = params.sni
 		result.uot = params.uot
@@ -1588,7 +1604,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if url.userinfo then
 			result.snell_psk = UrlDecode(url.userinfo)
 		end
-		local params = parse_query(url.search, "decode", true)
+		local params = parse_query(url.search, "decode")
 		result.address, result.port = node_address(url, "443")
 		result.snell_psk = params.psk or result.snell_psk
 		result.password = params.userkey
@@ -2177,8 +2193,9 @@ local function parse_link(raw, add_mode, group, sub_cfg)
 						result = processData(szType, v, add_mode, group, sub_cfg)
 					elseif not szType then
 						local node = api.trim(v)
-						local dat = split(node, "://")
-						if dat and dat[1] and dat[2] then
+						-- 只在第一个 :// 处拆分，参数和备注里也可能有网址。
+						local dat = { node:match("^(.-)://(.+)$") }
+						if dat[1] and dat[2] then
 							if dat[1] == 'vmess' or dat[1] == 'ssr' then
 								local link = api.trim(dat[2]:gsub("#.*$", ""))
 								result = processData(dat[1], base64Decode(link), add_mode, group, sub_cfg)

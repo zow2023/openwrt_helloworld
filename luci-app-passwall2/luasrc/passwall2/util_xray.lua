@@ -161,7 +161,7 @@ function gen_outbound(flag, node, tag, proxy_table)
 		end
 
 		node.address = (node.address or ""):lower()
-		local node_domains, download_sockopt = {}
+		local node_domains = {}
 		if api.datatypes.hostname(node.address) and not api.is_ip(node.address) then table.insert(node_domains, node.address) end
 
 		result = {
@@ -294,9 +294,8 @@ function gen_outbound(flag, node, tag, proxy_table)
 							local strategy = sockopt.domainStrategy or sockopt.DomainStrategy
 							local address = download.address or download.Address
 							if type(address) == "string" and api.datatypes.hostname(address) and not api.is_ip(address)
-								and (not strategy or (strategy ~= "" and strategy:lower() ~= "asis")) then
+								and type(strategy) == "string" and strategy ~= "" and strategy:lower() ~= "asis" then
 								table.insert(node_domains, address:lower())
-								if not strategy then download_sockopt = sockopt end
 							end
 						end
 						-- Handling User-Agent
@@ -557,14 +556,6 @@ function gen_outbound(flag, node, tag, proxy_table)
 				end
 			end
 			if not config_address or config_address == "" then return result end
-			-- With node-specific DNS, inherit the upload settings unless the download specifies its own DNS strategy.
-			if download_sockopt then
-				local upload = result.streamSettings.sockopt
-				download_sockopt.domainStrategy = upload.domainStrategy ~= "" and upload.domainStrategy or "UseIP"
-				if upload.happyEyeballs and not (download_sockopt.happyEyeballs or download_sockopt.HappyEyeballs) then
-					download_sockopt.happyEyeballs = api.clone(upload.happyEyeballs)
-				end
-			end
 			GLOBAL.DNS_SERVER[node_id] = {
 				tag = dns_tag,
 				queryStrategy = node.domain_strategy or "UseIP",
@@ -593,8 +584,8 @@ function gen_config_server(node)
 	local settings = nil
 	local routing = nil
 	local outbounds = {
-		{ protocol = "freedom", tag = "direct", settings = { firewall = {{ action = "allow" }}}},
-		{ protocol = "freedom", tag = "blocked", settings = { firewall = {{ action = "block", delay = 0, logLevel = "none" }} } }
+		{ protocol = "direct", tag = "direct", settings = { firewall = {{ action = "allow" }}}},
+		{ protocol = "direct", tag = "blocked", settings = { firewall = {{ action = "block", delay = 0, logLevel = "none" }} } }
 	}
 
 	local users = node.users or {}
@@ -754,7 +745,7 @@ function gen_config_server(node)
 		local outbound = nil
 		if node.outbound_node == "_iface" and node.outbound_node_iface then
 			outbound = {
-				protocol = "freedom",
+				protocol = "direct",
 				tag = "outbound",
 				streamSettings = {
 					sockopt = {
@@ -1100,7 +1091,7 @@ function gen_config(var)
 			error("Unable to write private Xray configuration file")
 		end
 		var.asset_location = api.uci_get_c("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"
-		local status, result = api.exec_call("ucode /usr/share/passwall2/xray_json.uc generate " ..
+		local status, result = api.exec_call("lua /usr/share/passwall2/xray_json.lua generate " ..
 			api.util.shellquote(path) .. " " .. api.util.shellquote(jsonc.stringify(var)))
 		fs.unlink(path)
 		if status ~= 0 then error("Invalid Xray JSON client configuration") end
@@ -1327,7 +1318,8 @@ function gen_config(var)
 		end
 		local loopback_outbound = gen_loopback(loopback_tag, loopback_dst)
 		local inbound_tag = loopback_outbound.settings.inboundTag
-		table.insert(rules, { inboundTag = { inbound_tag }, balancerTag = balancer_tag })
+		-- Prioritize balancer loopback traffic over user-defined shunt rules.
+		table.insert(rules, 1, { inboundTag = { inbound_tag }, balancerTag = balancer_tag })
 		return balancer_tag, loopback_outbound
 	end
 
@@ -1412,9 +1404,17 @@ function gen_config(var)
 				end
 			end
 		end
-		if node.chain_proxy == "3" and node.outbound_iface then
-			if outbound.streamSettings and outbound.streamSettings.sockopt then
-				outbound.streamSettings.sockopt.interface = node.outbound_iface
+		if node.chain_proxy == "3" and node.outbound_iface and node.outbound_iface ~= "" then
+			local stream = outbound.streamSettings
+			if stream and stream.sockopt then
+				stream.sockopt.interface = node.outbound_iface
+				-- Inherit the outbound interface unless the download specifies its own.
+				local extra = stream.xhttpSettings and stream.xhttpSettings.extra
+				local download = extra and (extra.downloadSettings or extra.DownloadSettings)
+				local sockopt = type(download) == "table" and (download.sockopt or download.Sockopt)
+				if sockopt and not (sockopt.interface or sockopt.Interface) then
+					sockopt.interface = node.outbound_iface
+				end
 			end
 		end
 		return default_outTag, last_insert_outbound
@@ -1459,7 +1459,7 @@ function gen_config(var)
 				if node.iface then
 					outbound = {
 						tag = tag,
-						protocol = "freedom",
+						protocol = "direct",
 						streamSettings = {
 							sockopt = {
 								mark = 255,
@@ -1551,6 +1551,17 @@ function gen_config(var)
 				remote_dns_fake = true
 			end
 
+			-- DNS blocking must not broaden a connection-specific reject rule.
+			local function can_dns_block(e)
+				local network = api.trim(e.network)
+				return (network == "" or network == "tcp,udp")
+					and api.trim(e.protocol) == ""
+					and api.trim(e.inbound) == ""
+					and api.trim(e.source) == ""
+					and api.trim(e.sourcePort) == ""
+					and api.trim(e.port) == ""
+			end
+
 			--shunt rule
 			api.uci_foreach_c("shunt_rules", function(e)
 				if node["shunt_group"] ~= e.group then
@@ -1562,7 +1573,7 @@ function gen_config(var)
 						outboundTag = default_outboundTag
 					end
 					local protocols = nil
-					if e["protocol"] and e["protocol"] ~= "" then
+					if api.trim(e.protocol or "") ~= "" then
 						protocols = {}
 						string.gsub(e["protocol"], '[^' .. " " .. ']+', function(w)
 							table.insert(protocols, w)
@@ -1608,7 +1619,7 @@ function gen_config(var)
 							b_add = nil
 							domains = nil
 						end
-						if outboundTag and b_add then
+						if outboundTag and b_add and (outboundTag ~= "blackhole" or can_dns_block(e)) then
 							table.insert(dns_domain_rules, api.clone(domain_table))
 						end
 					end
@@ -1655,7 +1666,8 @@ function gen_config(var)
 						_rule.ip = ip
 						table.insert(rules, _rule)
 					end
-					if not domains and not ip and (network ~= "" or rule.port) then
+					local has_target = api.trim(e.domain_list or "") ~= "" or api.trim(e.ip_list or "") ~= ""
+					if not domains and not ip and not has_target and (network ~= "" or rule.port or rule.protocol) then
 						table.insert(rules, rule)
 					end
 				end
@@ -2187,7 +2199,7 @@ function gen_config(var)
 		}
 
 		local direct_outbound = {
-			protocol = "freedom",
+			protocol = "direct",
 			tag = "direct",
 			settings = {
 				firewall = {{ action = "allow" }}
@@ -2206,7 +2218,7 @@ function gen_config(var)
 		end
 
 		local blackhole_outbound = {
-			protocol = "freedom",
+			protocol = "direct",
 			tag = "blackhole",
 			settings = { firewall = {{ action = "block", delay = 0, logLevel = "none" }} }
 		}
@@ -2322,7 +2334,7 @@ function gen_proto_config(var)
 	end
 
 	table.insert(outbounds, {
-		protocol = "freedom",
+		protocol = "direct",
 		tag = "direct",
 		settings = {
 			firewall = {{ action = "allow" }}
